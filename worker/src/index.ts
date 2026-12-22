@@ -749,7 +749,7 @@ function listaEfectiva(env: Env, doc: DocIA): Json[] {
     const id = instEsFreellm(env) ? 'freellmapi' : IA_CATALOGO.find((c) => c.url && inst.url.startsWith(c.url))?.id;
     if (!(id && catIA(id)?.sinClave && !doc.quitados.includes(id))) out.push({ id: 'instalacion', url: inst.url, key: inst.clave, modelos: inst.modelos, origen: 'instalacion', de: id || inst.nombre });
   }
-  for (const c of IA_CATALOGO.filter((c) => c.sinClave && (c.id !== 'workersai' || env.AI) && (c.id !== 'motor' || (env.HYPIA && env.HYPIA_CLAVE)))) {
+  for (const c of IA_CATALOGO.filter((c) => c.sinClave && (c.id !== 'workersai' || env.AI) && (c.id !== 'motor' || MOTOR))) {
     if (!doc.quitados.includes(c.id)) out.push({ id: c.id, url: c.url, key: '', modelos: c.modelos, origen: 'sin_clave' });
   }
   if (doc.orden?.length) {
@@ -2057,7 +2057,9 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     AI_BIND = env.AI || null;
-    MOTOR = env.HYPIA && env.HYPIA_CLAVE ? (r, init = {}) => env.HYPIA!.fetch('https://motor' + r, { ...init, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.HYPIA_CLAVE}` } }) : null;
+    // Misma cuenta: enlace interno. Otra cuenta: por su dirección pública.
+    const baseMotor = env.HYPIA ? 'https://motor' : String(env.HYPIA_URL || '').replace(/\/v1\/?$/, '');
+    MOTOR = baseMotor && env.HYPIA_CLAVE ? (r, init = {}) => (env.HYPIA ? env.HYPIA.fetch.bind(env.HYPIA) : fetch)(baseMotor + r, { ...init, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.HYPIA_CLAVE}` } }) : null;
     const url = new URL(req.url);
     const ruta = url.pathname.replace(/\/+$/, '') || '/';
     try {

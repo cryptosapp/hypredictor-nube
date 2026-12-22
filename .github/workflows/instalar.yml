@@ -82,15 +82,26 @@ jobs:
           APP: ${{ secrets.KUMO_APP_TOKEN }}
           RUN: ${{ secrets.KUMO_RUNNER_TOKEN }}
           GHT: ${{ secrets.KUMO_GH_TOKEN }}
+          HYU: ${{ secrets.KUMO_HYPIA_URL }}
+          HYC: ${{ secrets.KUMO_HYPIA_CLAVE }}
         run: |
           sed -e "s/__NOMBRE__/$NOMBRE/" -e "s/__KV_ID__/${{ steps.kv.outputs.id }}/" wrangler.toml.plantilla > wrangler.toml
           npm install --no-audit --no-fund
           ver="KUMO_VERSION:$(cat ../runner/version.txt 2>/dev/null || echo 1.0.0)"
-          if ! npx wrangler deploy --var "$ver" --var "REPO_CICLO:$GITHUB_REPOSITORY"; then
-            # Otra cuenta sin el motor o token sin Workers AI: se despliega sin ellos (quedan los gratuitos sin clave).
-            echo "::warning::Se instala sin motor ni Workers AI: tu cuenta no tiene el Worker hyp-ia o el token no permite Workers AI."
-            sed -i -e '/^\[ai\]/,/^binding/d' -e '/^\[\[services\]\]/,/^service/d' wrangler.toml
-            npx wrangler deploy --var "$ver" --var "REPO_CICLO:$GITHUB_REPOSITORY"
+          desplegar() { npx wrangler deploy --var "$ver" --var "REPO_CICLO:$GITHUB_REPOSITORY"; }
+          # El motor en otra cuenta no admite enlace interno: se usa su dirección (HYPIA_URL).
+          # Solo si también falla así se quita Workers AI (token sin ese permiso).
+          if ! desplegar; then
+            sed -i '/^\[\[services\]\]/,/^service/d' wrangler.toml
+            if ! desplegar; then
+              echo "::warning::Tu token de Cloudflare no permite Workers AI: se instala sin él."
+              sed -i '/^\[ai\]/,/^binding/d' wrangler.toml
+              desplegar
+            fi
+          fi
+          if [ -n "$HYC" ] && [ -n "$HYU" ]; then
+            printf '%s' "$HYU" | npx wrangler secret put HYPIA_URL
+            printf '%s' "$HYC" | npx wrangler secret put HYPIA_CLAVE
           fi
           # Reloj de los ciclos: Cloudflare los lanza cada 30 min (el cron de GitHub se atrasa horas).
           if [ -n "$GHT" ]; then printf '%s' "$GHT" | npx wrangler secret put GH_TOKEN
@@ -119,3 +130,11 @@ jobs:
           git diff --cached --quiet || git commit -m "Kumo instalado en $url"
           git push
           echo "### ☁️ Kumo listo en $url" >> "$GITHUB_STEP_SUMMARY"
+
+      # Una sola nube: si quedó otra llamada «predict» en la cuenta, se le apaga el reloj (no se borra nada).
+      - name: Apagar el reloj de la nube duplicada
+        if: env.NOMBRE != 'predict'
+        run: |
+          curl -fsS -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" --data '[]' \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/predict/schedules" >/dev/null \
+            && echo "Reloj de «predict» apagado" || echo "No hay otra nube «predict»"
