@@ -41,6 +41,12 @@ jobs:
           [ -n "$IA_URL$GROQ" ] || echo "::warning::Sin proveedor de IA: el bot funcionará sin IA"
           if [ -n "$falta" ]; then echo "::error::Faltan secretos:$falta"; exit 1; fi
 
+      # Al actualizar se conserva el nombre de tu nube (y con él su base de datos).
+      - name: Nombre de la nube
+        run: |
+          n=$(jq -r '.url // empty' kumo.json 2>/dev/null | sed -nE 's#^https://([a-z0-9-]+)\..*#\1#p' || true)
+          echo "NOMBRE=${n:-kumo-predice}" >> "$GITHUB_ENV"
+
       - name: Subdominio workers.dev
         id: sub
         run: |
@@ -58,10 +64,10 @@ jobs:
         id: kv
         run: |
           api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
-          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api?per_page=100" | jq -r '.result[] | select(.title=="predict-KUMO") | .id' | head -1)
+          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api?per_page=100" | jq -r --arg t "$NOMBRE-KUMO" '.result[] | select(.title==$t) | .id' | head -1)
           if [ -z "$id" ]; then
             id=$(curl -fsS -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
-              --data '{"title":"predict-KUMO"}' "$api" | jq -r '.result.id')
+              --data "{\"title\":\"$NOMBRE-KUMO\"}" "$api" | jq -r '.result.id')
           fi
           [ -n "$id" ] && [ "$id" != "null" ] || { echo "::error::No pude crear la base KV"; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
@@ -75,16 +81,20 @@ jobs:
           IA_CLAVE: ${{ secrets.IA_CLAVE }}
           APP: ${{ secrets.KUMO_APP_TOKEN }}
           RUN: ${{ secrets.KUMO_RUNNER_TOKEN }}
+          GHT: ${{ secrets.KUMO_GH_TOKEN }}
         run: |
-          sed "s/__KV_ID__/${{ steps.kv.outputs.id }}/" wrangler.toml.plantilla > wrangler.toml
+          sed -e "s/__NOMBRE__/$NOMBRE/" -e "s/__KV_ID__/${{ steps.kv.outputs.id }}/" wrangler.toml.plantilla > wrangler.toml
           npm install --no-audit --no-fund
           ver="KUMO_VERSION:$(cat ../runner/version.txt 2>/dev/null || echo 1.0.0)"
-          if ! npx wrangler deploy --var "$ver"; then
+          if ! npx wrangler deploy --var "$ver" --var "REPO_CICLO:$GITHUB_REPOSITORY"; then
             # Otra cuenta sin el motor o token sin Workers AI: se despliega sin ellos (quedan los gratuitos sin clave).
             echo "::warning::Se instala sin motor ni Workers AI: tu cuenta no tiene el Worker hyp-ia o el token no permite Workers AI."
             sed -i -e '/^\[ai\]/,/^binding/d' -e '/^\[\[services\]\]/,/^service/d' wrangler.toml
-            npx wrangler deploy --var "$ver"
+            npx wrangler deploy --var "$ver" --var "REPO_CICLO:$GITHUB_REPOSITORY"
           fi
+          # Reloj de los ciclos: Cloudflare los lanza cada 30 min (el cron de GitHub se atrasa horas).
+          if [ -n "$GHT" ]; then printf '%s' "$GHT" | npx wrangler secret put GH_TOKEN
+          else echo "::warning::Sin KUMO_GH_TOKEN: si la nube no lo tenía ya, los ciclos no se lanzan solos. Actualiza la nube desde la app."; fi
           printf '%s' "$APP" | npx wrangler secret put APP_TOKEN
           printf '%s' "$RUN" | npx wrangler secret put RUNNER_TOKEN
           # Secretos de IA: se ponen si existen y se borran si ya no (al cambiar de proveedor).
@@ -96,7 +106,7 @@ jobs:
 
       - name: Comprobar y guardar la dirección
         run: |
-          url="https://predict.${{ steps.sub.outputs.sub }}.workers.dev"
+          url="https://$NOMBRE.${{ steps.sub.outputs.sub }}.workers.dev"
           for i in $(seq 1 20); do
             if curl -fsS "$url/api/salud" | jq -e '.ok' >/dev/null; then ok=1; break; fi
             sleep 6
