@@ -140,6 +140,8 @@ def ciclo(remoto, parcial=None, info=None):
         if mercados() is not None:
             ejecutadas += ex.liquidar(consultar, abiertos, hasta=hasta + 4)
     saldos = ex.saldos()
+    if getattr(ex, "aviso_cuenta", None):
+        notas.append(ex.aviso_cuenta)
     preds = PR.describir(ex.predicciones, ex._info_hl, ex.entradas) if ex.predicciones else []
 
     giros = {str(k): v for k, v in (estado.get("giros") or {}).items() if v > time.time() * 1000 - 14 * 86_400_000}
@@ -215,9 +217,16 @@ def ciclo(remoto, parcial=None, info=None):
             lecc = A.lecciones(apr) + T.lecciones(datos_ent) + T.resumen_para_ia(ent.get("modelo"))
             historial = " ".join(x for x in (FB.para_ia(FB.resumir(estado.get("feedback"))) if estado.get("feedback") else None,
                                              ("Lo que aprendiste de tus resultados oficiales: " + " ".join(lecc)) if lecc else None) if x) or None
+
+            def opinar(c, p):
+                # El reloj de la IA empieza al preguntarle: bajar velas antes no le quita tiempo.
+                if ia.LIMITE_TS is not None:
+                    ia.LIMITE_TS = time.time() + IA_SEGUNDOS
+                return ia.opinar_predicciones(c, p, glob, None, historial)
+
             nuevas_p, notas_p, resumen = PR.proponer(
                 cfg, lista, preds, pendientes, saldos.get("USDC", 0.0),
-                lambda c, p: ia.opinar_predicciones(c, p, glob, None, historial),
+                opinar,
                 libro=ex.mejor_precio_prediccion, glob=glob, excluir={int(k) for k in giros}, aprender={"reg": apr, "aj": aj, "modelo": ent.get("modelo")},
                 velas_de=lambda sub: _velas_15m(info, sub))
             notas += notas_p

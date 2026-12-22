@@ -1,6 +1,6 @@
-# Lo completa el workflow «Instalar Kumo Predice» con tus datos. No edites a mano.
-# Nombre propio: no pisa la nube de Kumo si la tienes en la misma cuenta de Cloudflare.
-name = "kumo-predice"
+# Lo completa el workflow «Instalar Predict» con tus datos. No edites a mano.
+# Nombre propio: no pisa la nube de Kumo ni la de Kumo Predice si la tienes en la misma cuenta de Cloudflare.
+name = "predict"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
 workers_dev = true
@@ -9,7 +9,15 @@ workers_dev = true
 binding = "KUMO"
 id = "__KV_ID__"
 
-# Workers AI: la IA de tu propia cuenta (gratis, sin clave). Si el token no lo permite,
-# instalar.yml quita este bloque y despliega igual.
+# Workers AI: la IA de tu propia cuenta (gratis, sin clave).
 [ai]
 binding = "AI"
+
+# Motor FreeLLMAPI en la nube (Worker hyp-ia). Usa los secretos HYPIA_URL y HYPIA_CLAVE.
+[[services]]
+binding = "HYPIA"
+service = "hyp-ia"
+
+# Dispara el ciclo de GitHub cada 30 min (secreto GH_TOKEN).
+[triggers]
+crons = ["*/30 * * * *"]

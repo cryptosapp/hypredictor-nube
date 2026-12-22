@@ -14,6 +14,9 @@ export interface Env {
   IA_URL?: string;
   IA_MODELOS?: string;
   IA_CLAVE?: string;
+  HYPIA_URL?: string;   // hyp-ia (servidor IA en Cloudflare), base /v1
+  HYPIA_CLAVE?: string; // token de hyp-ia
+  HYPIA?: { fetch(url: string, init?: RequestInit): Promise<Response> }; // enlace interno (entre Workers de la misma cuenta, fetch por workers.dev da error 1042)
   GROQ_API_KEY?: string;
   GROQ_MODEL?: string;
   // Versión del código de la nube (runner/version.txt), la pone instalar.yml.
@@ -21,6 +24,9 @@ export interface Env {
   // Workers AI (binding «AI» de wrangler.toml): la IA corre dentro de tu propio Worker,
   // gratis (10.000 neuronas al día) y sin clave. Si el token no pudo crear el binding, no está.
   AI?: { run: (modelo: string, entrada: Json) => Promise<any> };
+  // Cron: dispara el ciclo de GitHub cada 30 min (secreto GH_TOKEN, repo REPO_CICLO).
+  GH_TOKEN?: string;
+  REPO_CICLO?: string;
 }
 
 const GROQ_MODELOS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile'];
@@ -609,7 +615,7 @@ async function runnerConfig(env: Env, origen = ''): Promise<Response> {
   const { lista: ia_proveedores } = await proveedoresIA(env);
   const importar = await leer<Json[] | null>(env, 'importar_pendiente', null);
   return json({ config, estado_runner: estado.runner || {}, ordenes, ia_pref, ordenes_pred, importar,
-    ia_proveedores: ia_proveedores.map((p) => ({ id: p.id, ...(p.url === WAI_URL ? { url: `${origen}/runner/ia/v1`, key: env.RUNNER_TOKEN } : { url: p.url, key: p.key }), modelos: p.elegidos, reserva: p.reserva })), ia_consenso: config.ia_consenso });
+    ia_proveedores: ia_proveedores.map((p) => ({ id: p.id, ...(p.url === MOTOR_URL ? { url: env.HYPIA_URL, key: env.HYPIA_CLAVE } : p.url === WAI_URL ? { url: `${origen}/runner/ia/v1`, key: env.RUNNER_TOKEN } : { url: p.url, key: p.key }), modelos: p.elegidos, reserva: p.reserva })), ia_consenso: config.ia_consenso });
 }
 
 // ---------------------------------------------------------------- Proveedores de IA
@@ -620,7 +626,12 @@ async function runnerConfig(env: Env, origen = ''): Promise<Response> {
 // (si alguno no se quita a propósito), para que la IA nunca quede caída por uno solo.
 // Las claves nunca vuelven completas a la app ni a la bitácora: solo recortadas.
 const WAI_URL = 'workersai:';
-const WAI_MODELOS = ['@cf/openai/gpt-oss-120b', '@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/qwen/qwen3.8-27b'];
+// Sin Llama 3.3: en preguntas de probabilidad con respuesta conocida se equivocó 11 puntos de media (gpt-oss y Qwen, 0).
+const WAI_MODELOS = ['@cf/openai/gpt-oss-120b', '@cf/qwen/qwen3.8-27b'];
+// Motor FreeLLMAPI en la nube (Worker hyp-ia): rota solo entre proveedores gratis. La nube lo
+// llama por enlace interno; el runner, por su dirección pública.
+const MOTOR_URL = 'motor:';
+let MOTOR: ((ruta: string, init?: RequestInit) => Promise<Response>) | null = null;
 let AI_BIND: Env['AI'] | null = null; // se fija en cada petición (preguntarIA no recibe env)
 // Dirección actual del túnel https de tu FreeLLMAPI (la manda tunel-freellmapi.sh desde el
 // teléfono cada vez que cambia). Se lee de KV al empezar cada petición de API.
@@ -640,13 +651,43 @@ const IA_CATALOGO: Json[] = [
     nota: 'Tu router: rota solo entre sus proveedores gratis. Pega su dirección pública (https://…/v1) y su clave unificada.' },
   // Workers AI: la IA de tu propia cuenta de Cloudflare (como laboratorio.ia). Sin clave ni
   // dirección: la nube la llama por dentro y al runner se la presta en /runner/ia/v1.
+  { id: 'motor', nombre: 'FreeLLMAPI en tu nube (motor)', url: MOTOR_URL, sinClave: true, nota: 'El motor de la app: siempre encendido, sin teléfono. Rota entre varios proveedores gratis y, si uno falla o tarda, responde el siguiente.', modelos: ['auto'] },
   { id: 'workersai', nombre: 'Workers AI (tu Cloudflare)', url: WAI_URL, sinClave: true, nota: 'La IA de tu propia cuenta de Cloudflare: sin clave, gratis hasta 10.000 neuronas al día (se reponen a las 00:00 UTC).',
     modelos: WAI_MODELOS },
   { id: 'kilo', nombre: 'Kilo (sin clave)', url: 'https://api.kilo.ai/api/gateway', sinClave: true, nota: 'Sin registro. Sus modelos gratis cambian seguido.',
-    modelos: ['nvidia/nemotron-3-super-120b-a12b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'poolside/laguna-s-2.1:free'] },
-  { id: 'llm7', nombre: 'LLM7 (sin clave)', url: 'https://api.llm7.io/v1', sinClave: true, nota: 'Sin registro. Límite anónimo bajo.', modelos: ['GLM-5.3-Flash', 'gpt-oss:20b', 'DeepSeek-V4-Flash-0731'] },
+    modelos: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'nvidia/nemotron-3.5-super-vl:free'] },
+  { id: 'llm7', nombre: 'LLM7 (sin clave)', url: 'https://api.llm7.io/v1', sinClave: true, nota: 'Sin registro. Límite anónimo bajo.', modelos: ['gpt-oss:20b'] },
   { id: 'ovh', nombre: 'OVH (sin clave)', url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1', sinClave: true, nota: 'Sin registro. Solo 2 consultas por minuto: queda de último respaldo.',
-    modelos: ['gpt-oss-120b', 'Meta-Llama-3_3-70B-Instruct', 'Qwen3.8-27B'] },
+    modelos: ['gpt-oss-120b', 'Qwen3.8-27B'] },
+  // Los demás proveedores compatibles que conoce FreeLLMAPI (piden clave).
+  { id: 'nvidia', nombre: 'NVIDIA NIM', url: 'https://integrate.api.nvidia.com/v1', prefijos: [], link: 'https://build.nvidia.com/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'huggingface', nombre: 'Hugging Face', url: 'https://router.huggingface.co/v1', prefijos: [], link: 'https://huggingface.co/settings/tokens', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'ollama', nombre: 'Ollama Cloud', url: 'https://ollama.com/v1', prefijos: [], link: 'https://ollama.com/settings/keys', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'siliconflow', nombre: 'SiliconFlow', url: 'https://api.siliconflow.com/v1', prefijos: [], link: 'https://cloud.siliconflow.cn/account/ak', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'reka', nombre: 'Reka', url: 'https://api.reka.ai/v1', prefijos: [], link: 'https://platform.reka.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'requesty', nombre: 'Requesty', url: 'https://router.requesty.ai/v1', prefijos: [], link: 'https://app.requesty.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'sealion', nombre: 'SEA-LION', url: 'https://api.sea-lion.ai/v1', prefijos: [], link: 'https://sea-lion.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'qianfan', nombre: 'Baidu Qianfan', url: 'https://qianfan.baidubce.com/v2', prefijos: [], link: 'https://console.bce.baidu.com/qianfan/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'volcengine', nombre: 'Volcengine (ByteDance)', url: 'https://ark.cn-beijing.volces.com/api/v3', prefijos: [], link: 'https://console.volcengine.com/ark', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'xfyun', nombre: 'iFlytek Spark', url: 'https://spark-api-open.xf-yun.com/v1', prefijos: [], link: 'https://console.xfyun.cn/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'longcat', nombre: 'LongCat', url: 'https://api.longcat.chat/openai/v1', prefijos: [], link: 'https://longcat.chat/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'bai', nombre: 'B.AI', url: 'https://api.b.ai/v1', prefijos: [], link: 'https://b.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'anyapi', nombre: 'AnyAPI', url: 'https://api.anyapi.ai/v1', prefijos: [], link: 'https://anyapi.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'powertokens', nombre: 'PowerTokens', url: 'https://api.powertokens.ai/v1', prefijos: [], link: 'https://powertokens.ai/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'cheapllm', nombre: 'CheapLLM', url: 'https://cheapllm.shop/v1', prefijos: [], link: 'https://cheapllm.shop/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'tokenreply', nombre: 'TokenReply', url: 'https://api.tokenreply.com/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'radeon', nombre: 'AMD Radeon', url: 'https://developer.amd.com.cn/radeon/api/v1', prefijos: [], link: 'https://developer.amd.com.cn/', nota: 'Del catálogo de FreeLLMAPI. Tu clave se prueba con un mensaje real antes de guardarla.' },
+  { id: 'opencode', nombre: 'OpenCode Zen', url: 'https://opencode.ai/zen/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'agnes', nombre: 'Agnes AI', url: 'https://apihub.agnes-ai.com/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'routeway', nombre: 'Routeway', url: 'https://api.routeway.ai/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'bazaarlink', nombre: 'BazaarLink', url: 'https://bazaarlink.ai/api/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'ainative', nombre: 'AI Native Studio', url: 'https://api.ainative.studio/api/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'aion', nombre: 'Aion Labs', url: 'https://api.aionlabs.ai/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'navy', nombre: 'Navy', url: 'https://api.navy/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'nara', nombre: 'Nara (Bynara)', url: 'https://router.bynara.id/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'orcarouter', nombre: 'OrcaRouter', url: 'https://api.orcarouter.ai/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'unorouter', nombre: 'UnoRouter', url: 'https://api.unorouter.com/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
+  { id: 'xkiro', nombre: 'XKiro', url: 'https://api.xkiro.com/v1', prefijos: [], nota: 'Del catálogo de FreeLLMAPI. No tengo confirmada su página de claves: búscala en la web del proveedor.' },
 ];
 const catIA = (id: string) => IA_CATALOGO.find((c) => c.id === id);
 const recortar = (k: string) => (k ? (k.length > 10 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '…') : '');
@@ -664,7 +705,7 @@ async function llaveIA(env: Env): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', h, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 // `elegidos` = los modelos que marcaste para trabajar («proveedor|modelo»); sin marcar ninguno, todos.
-type DocIA = { lista: Json[]; quitados: string[]; orden?: string[]; elegidos?: string[] };
+type DocIA = { lista: Json[]; quitados: string[]; orden?: string[]; elegidos?: string[]; motor?: boolean };
 async function leerDocIA(env: Env): Promise<{ doc: DocIA; ilegible: boolean; migrar: boolean }> {
   const crudo = await env.KUMO.get('ia_proveedores');
   const vacio: DocIA = { lista: [], quitados: [] };
@@ -676,10 +717,20 @@ async function leerDocIA(env: Env): Promise<{ doc: DocIA; ilegible: boolean; mig
   try {
     const plano = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: deB64(x.iv) }, await llaveIA(env), deB64(x.data));
     const d = JSON.parse(new TextDecoder().decode(plano));
-    return { doc: { lista: d.lista || [], quitados: d.quitados || [], orden: d.orden, elegidos: d.elegidos }, ilegible: false, migrar: false };
+    return { doc: { lista: d.lista || [], quitados: d.quitados || [], orden: d.orden, elegidos: d.elegidos, motor: d.motor }, ilegible: false, migrar: false };
   } catch {
     return { doc: vacio, ilegible: true, migrar: false }; // cambió el token de la app
   }
+}
+// Una sola vez: el motor entra primero y marcado aunque ya tuvieras orden y modelos elegidos.
+async function docIA(env: Env): Promise<{ doc: DocIA; ilegible: boolean; migrar: boolean }> {
+  const r = await leerDocIA(env);
+  if (r.ilegible || r.doc.motor || !MOTOR) return r;
+  const d = r.doc;
+  d.motor = true;
+  if (d.orden?.length) d.orden = ['motor', ...d.orden.filter((x) => x !== 'motor')];
+  if (d.elegidos?.length) d.elegidos = ['motor|auto', ...d.elegidos.filter((x) => x !== 'motor|auto')];
+  return { doc: d, ilegible: false, migrar: true };
 }
 async function guardarDocIA(env: Env, doc: DocIA): Promise<void> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -698,7 +749,7 @@ function listaEfectiva(env: Env, doc: DocIA): Json[] {
     const id = instEsFreellm(env) ? 'freellmapi' : IA_CATALOGO.find((c) => c.url && inst.url.startsWith(c.url))?.id;
     if (!(id && catIA(id)?.sinClave && !doc.quitados.includes(id))) out.push({ id: 'instalacion', url: inst.url, key: inst.clave, modelos: inst.modelos, origen: 'instalacion', de: id || inst.nombre });
   }
-  for (const c of IA_CATALOGO.filter((c) => c.sinClave && (c.id !== 'workersai' || env.AI))) {
+  for (const c of IA_CATALOGO.filter((c) => c.sinClave && (c.id !== 'workersai' || env.AI) && (c.id !== 'motor' || (env.HYPIA && env.HYPIA_CLAVE)))) {
     if (!doc.quitados.includes(c.id)) out.push({ id: c.id, url: c.url, key: '', modelos: c.modelos, origen: 'sin_clave' });
   }
   if (doc.orden?.length) {
@@ -717,7 +768,7 @@ function listaEfectiva(env: Env, doc: DocIA): Json[] {
   return out;
 }
 async function proveedoresIA(env: Env): Promise<{ lista: Json[]; ilegible: boolean }> {
-  const { doc, ilegible, migrar } = await leerDocIA(env);
+  const { doc, ilegible, migrar } = await docIA(env);
   if (migrar) await guardarDocIA(env, doc); // migra la lista vieja a cifrada
   return { lista: listaEfectiva(env, doc), ilegible };
 }
@@ -759,7 +810,9 @@ async function preguntarIA(prov: Json, modelo: string, mensajes: Json[], ms: num
   for (const formatoJson of [true, false]) {
     let r: Response;
     try {
-      r = await fetch(`${prov.url}/chat/completions`, { method: 'POST', headers: cab, body: JSON.stringify(cuerpoIA(prov, modelo, mensajes, formatoJson)), signal: AbortSignal.timeout(ms) });
+      const init = { method: 'POST', headers: cab, body: JSON.stringify(cuerpoIA(prov, modelo, mensajes, formatoJson)), signal: AbortSignal.timeout(ms) };
+      if (prov.url === MOTOR_URL && !MOTOR) return { ok: false, status: 503, error: 'el motor no está enlazado a tu nube' };
+      r = prov.url === MOTOR_URL ? await MOTOR!('/v1/chat/completions', init) : await fetch(`${prov.url}/chat/completions`, init);
     } catch (e: any) {
       return { ok: false, status: 0, error: /timeout|abort/i.test(String(e?.name || e)) ? 'timeout' : 'sin conexión' };
     }
@@ -806,6 +859,7 @@ async function validarProveedor(id: string, clave: string, urlDada = ''): Promis
   const c0 = catIA(id);
   if (!c0) return { error: 'Proveedor desconocido' };
   if (id === 'workersai') return AI_BIND ? { modelos: WAI_MODELOS } : { error: 'Tu nube no tiene Workers AI: vuelve a instalarla con un token de Cloudflare que incluya «Workers AI»' };
+  if (id === 'motor') return MOTOR ? { modelos: c0.modelos } : { error: 'Tu nube no tiene el motor enlazado' };
   let c = c0;
   if (c0.propia) {
     const u = urlPropia(urlDada);
@@ -837,12 +891,20 @@ async function validarProveedor(id: string, clave: string, urlDada = ''): Promis
     : c.propia ? [...(ids.includes('auto') ? ['auto'] : []), ...elegirModelos(id, ids.filter((x) => x !== 'auto'))].slice(0, 3)
     : elegirModelos(id, ids);
   if (!modelos.length) return { error: `${c.nombre} no tiene ahora modelos de chat gratis disponibles` };
+  if (!c.sinClave && !c.propia) {
+    // Muchos publican su lista de modelos sin mirar la clave: solo un mensaje real la comprueba.
+    const rs = await Promise.all(modelos.map((m: string) => preguntarIA({ id, url: c.url, key: clave }, m, [{ role: 'user', content: 'Responde solo: {"ok":true}' }], 20_000)));
+    const sirven = modelos.filter((_: string, i: number) => rs[i].ok || rs[i].status === 200 || rs[i].status === 429 || rs[i].status === 0);
+    if (!sirven.length) return { error: rs.some((x) => x.status === 401 || x.status === 403) ? `Clave rechazada: ${c.nombre} no la reconoce. Revisa que la copiaste completa.` : `${c.nombre} no dejó usar ninguno de sus modelos con esta clave (${rs[0].error})` };
+    if (rs.every((x) => x.status === 0)) return { error: `${c.nombre} no respondió a tiempo: prueba de nuevo en un rato` };
+    return { modelos: sirven };
+  }
   return { modelos, url: c.propia ? c.url : undefined };
 }
 
 async function iaProveedoresApi(env: Env, ruta: string, c: Json): Promise<Response> {
   const config = await leerConfig(env);
-  const { doc, ilegible, migrar } = await leerDocIA(env);
+  const { doc, ilegible, migrar } = await docIA(env);
   if (migrar) await guardarDocIA(env, doc);
   const vista = (lista: Json[]) => lista.map((p, i) => ({
     id: p.id, nombre: p.id === 'instalacion' ? `Clave de la instalación${p.de ? ` (${catIA(p.de)?.nombre || p.de})` : ''}` : catIA(p.id)?.nombre || p.id,
@@ -853,6 +915,12 @@ async function iaProveedoresApi(env: Env, ruta: string, c: Json): Promise<Respon
     cifrada: true, ilegible, quitados: doc.quitados, consenso: config.ia_consenso,
     seleccion: listaEfectiva(env, doc).some((p) => p.reserva.length > 0), ...extra,
   });
+  if (ruta === '/api/ia/motor/uso' || ruta === '/api/ia/motor/fusion') {
+    if (!MOTOR) return json({ error: 'Tu nube no tiene el motor enlazado' }, 503);
+    const r = ruta.endsWith('uso') ? await MOTOR('/api/uso') : await MOTOR('/api/fusion', { method: 'POST', body: JSON.stringify({ messages: [{ role: 'user', content: String(c.pregunta || '').slice(0, 4000) }], modo: c.modo }) });
+    const d: any = await r.json().catch(() => ({}));
+    return r.ok ? json(d) : json({ error: d.error?.message || d.error || `El motor respondió ${r.status}`, detalle: d.error?.detalle }, 502);
+  }
   if (ruta === '/api/ia/proveedores' && c._get) return respuesta();
   if (!c.confirmed) return json({ error: 'Falta confirmar el cambio' }, 400);
 
@@ -1006,11 +1074,11 @@ async function iaVarias(env: Env, config: Json, mensajes: Json[], valido: (d: Js
   let cola = solo ? cands : [...primero, ...resto, ...reserva].slice(0, n + 6);
   const votos: { datos: Json; modelo: string; proveedor: string }[] = [], errores: Json[] = [], caidos = new Set<string>(), t0 = Date.now();
   while (cola.length && votos.length < n) {
-    // Es un botón de la app: con un voto ya en mano no se hace esperar más de ~40 s.
-    if (votos.length && Date.now() - t0 > 40_000) break;
+    // Es un botón de la app: con 2 votos no espera más de ~22 s; con uno, ~40 s.
+    if (votos.length && Date.now() - t0 > (votos.length >= 2 ? 12_000 : 25_000)) break;
     const ronda = cola.slice(0, n - votos.length).filter((c) => !caidos.has(c.prov.id));
     cola = cola.slice(n - votos.length);
-    const rs = await Promise.all(ronda.map((c) => preguntarIA(c.prov, c.modelo, mensajes, votos.length ? 25_000 : 45_000)));
+    const rs = await Promise.all(ronda.map((c) => preguntarIA(c.prov, c.modelo, mensajes, votos.length ? 15_000 : 22_000)));
     rs.forEach((r, i) => {
       const c = ronda[i];
       if (r.ok && valido(r.datos!)) votos.push({ datos: r.datos!, modelo: c.modelo, proveedor: c.prov.id });
@@ -1076,7 +1144,11 @@ async function radarAnalizar(env: Env, cuerpo: Json): Promise<Response> {
 // La IA analiza una posición y SUGIERE (mantener, vender o comprar más). Kumo no
 // ejecuta nada: el usuario decide y, si quiere, lo hace en Hyperliquid.
 const prediccionMem = new Map<string, { ts: number; datos: Json }>();
+// Un reintento: un 429 o un corte pasajero de Hyperliquid no debe dejar el ciclo sin mercados.
 async function hlInfo(cuerpo: Json): Promise<any> {
+  try { return await hlInfo1(cuerpo); } catch { await new Promise((r) => setTimeout(r, 700)); return hlInfo1(cuerpo); }
+}
+async function hlInfo1(cuerpo: Json): Promise<any> {
   const r = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cuerpo) });
   if (!r.ok) throw new Error(`Hyperliquid HTTP ${r.status}`);
   return r.json();
@@ -1817,6 +1889,8 @@ async function api(req: Request, env: Env, ruta: string, url: URL): Promise<Resp
       return semaforo(env);
     case 'GET /api/ia/proveedores':
       return iaProveedoresApi(env, ruta, { _get: true });
+    case 'GET /api/ia/motor/uso':
+    case 'POST /api/ia/motor/fusion':
     case 'POST /api/ia/proveedores':
     case 'POST /api/ia/proveedores/orden':
     case 'POST /api/ia/proveedores/probar':
@@ -1929,7 +2003,7 @@ async function waiChat(modelo: string, mensajes: Json[], max: number, ms: number
   if (!WAI_MODELOS.includes(modelo) && !/^@cf\/[\w.\/-]+$/.test(modelo)) return { ok: false, status: 400, error: 'modelo inválido' };
   try {
     const d: any = await Promise.race([
-      AI_BIND.run(modelo, { messages: mensajes, max_tokens: max, temperature: temperatura }),
+      AI_BIND.run(modelo, { messages: mensajes, max_tokens: max, temperature: temperatura, ...(/gpt-oss/.test(modelo) && { reasoning_effort: 'low' }) }), // misma puntería en las pruebas, ~40 % menos espera
       new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms)),
     ]);
     const ch = d?.choices?.[0];
@@ -1963,10 +2037,27 @@ async function waiOpenAI(req: Request, env: Env, ruta: string): Promise<Response
     choices: [{ index: 0, message: { role: 'assistant', content: r.texto || '' }, finish_reason: r.cortada ? 'length' : 'stop' }] });
 }
 
+// Cron de Cloudflare: pide a GitHub que corra el ciclo (workflow_dispatch), igual que «Lanzar ya».
+async function dispararCiclo(env: Env): Promise<string> {
+  if (!env.GH_TOKEN) return 'sin GH_TOKEN';
+  const repo = env.REPO_CICLO || 'humanx123/kumo-nube';
+  const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/ciclo.yml/dispatches`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'kumo-predice-cron', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ref: 'main' }),
+  });
+  return r.ok ? 'ciclo disparado' : `GitHub respondió ${r.status}`;
+}
+
 export default {
+  async scheduled(_evento: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<void> {
+    ctx.waitUntil(dispararCiclo(env).then((msg) => console.log('[cron]', msg)));
+  },
   async fetch(req: Request, env: Env): Promise<Response> {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     AI_BIND = env.AI || null;
+    MOTOR = env.HYPIA && env.HYPIA_CLAVE ? (r, init = {}) => env.HYPIA!.fetch('https://motor' + r, { ...init, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.HYPIA_CLAVE}` } }) : null;
     const url = new URL(req.url);
     const ruta = url.pathname.replace(/\/+$/, '') || '/';
     try {

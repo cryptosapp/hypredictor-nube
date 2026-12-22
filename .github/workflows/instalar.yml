@@ -1,4 +1,4 @@
-name: Instalar Kumo Predice
+name: Instalar Predict
 
 # Despliega (o actualiza) tu nube de Kumo en TU cuenta de Cloudflare.
 # La app lo lanza sola; también puedes ejecutarlo a mano desde la pestaña Actions.
@@ -38,7 +38,7 @@ jobs:
           [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || falta="$falta CLOUDFLARE_ACCOUNT_ID"
           [ -n "$APP" ] || falta="$falta KUMO_APP_TOKEN"
           [ -n "$RUN" ] || falta="$falta KUMO_RUNNER_TOKEN"
-          [ -n "$IA_URL$GROQ" ] || echo "::notice::IA: FreeLLMAPI corre dentro de cada ciclo; respaldo: Workers AI de tu Cloudflare y los gratuitos sin clave"
+          [ -n "$IA_URL$GROQ" ] || echo "::warning::Sin proveedor de IA: el bot funcionará sin IA"
           if [ -n "$falta" ]; then echo "::error::Faltan secretos:$falta"; exit 1; fi
 
       - name: Subdominio workers.dev
@@ -58,10 +58,10 @@ jobs:
         id: kv
         run: |
           api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
-          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api?per_page=100" | jq -r '.result[] | select(.title=="kumo-predice-KUMO") | .id' | head -1)
+          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api?per_page=100" | jq -r '.result[] | select(.title=="predict-KUMO") | .id' | head -1)
           if [ -z "$id" ]; then
             id=$(curl -fsS -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
-              --data '{"title":"kumo-predice-KUMO"}' "$api" | jq -r '.result.id')
+              --data '{"title":"predict-KUMO"}' "$api" | jq -r '.result.id')
           fi
           [ -n "$id" ] && [ "$id" != "null" ] || { echo "::error::No pude crear la base KV"; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
@@ -80,9 +80,9 @@ jobs:
           npm install --no-audit --no-fund
           ver="KUMO_VERSION:$(cat ../runner/version.txt 2>/dev/null || echo 1.0.0)"
           if ! npx wrangler deploy --var "$ver"; then
-            # Sin permiso de Workers AI en el token: se despliega sin él (quedan los gratuitos sin clave).
-            echo "::warning::Tu token de Cloudflare no permite Workers AI: la nube se instala sin él. Para activarlo, agrega el permiso «Workers AI: Edit» al token y vuelve a instalar."
-            sed -i '/^\[ai\]/,/^binding/d' wrangler.toml
+            # Otra cuenta sin el motor o token sin Workers AI: se despliega sin ellos (quedan los gratuitos sin clave).
+            echo "::warning::Se instala sin motor ni Workers AI: tu cuenta no tiene el Worker hyp-ia o el token no permite Workers AI."
+            sed -i -e '/^\[ai\]/,/^binding/d' -e '/^\[\[services\]\]/,/^service/d' wrangler.toml
             npx wrangler deploy --var "$ver"
           fi
           printf '%s' "$APP" | npx wrangler secret put APP_TOKEN
@@ -96,15 +96,15 @@ jobs:
 
       - name: Comprobar y guardar la dirección
         run: |
-          url="https://kumo-predice.${{ steps.sub.outputs.sub }}.workers.dev"
+          url="https://predict.${{ steps.sub.outputs.sub }}.workers.dev"
           for i in $(seq 1 20); do
             if curl -fsS "$url/api/salud" | jq -e '.ok' >/dev/null; then ok=1; break; fi
             sleep 6
           done
           [ -n "$ok" ] || { echo "::error::La nube no respondió en $url"; exit 1; }
           jq -n --arg url "$url" --arg v "$(jq -r .version worker/package.json)" --arg ts "$(date -u +%FT%TZ)" '{url:$url,version:$v,instalado:$ts}' > kumo.json
-          git config user.name "kumo-predice"
-          git config user.email "kumo-predice@users.noreply.github.com"
+          git config user.name "predict"
+          git config user.email "predict@users.noreply.github.com"
           git add kumo.json
           git diff --cached --quiet || git commit -m "Kumo instalado en $url"
           git push

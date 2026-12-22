@@ -50,6 +50,26 @@ def _cambio(t, precio):
     return (precio / previo - 1) * 100 if previo > 0 else 0.0
 
 
+def _ordenar_claves(direccion, privada):
+    """Quita espacios y comillas, y endereza la dirección y la clave si se guardaron al revés."""
+    a, b = (re.sub(r"[\s\"'`]", "", x or "") for x in (direccion, privada))
+    if re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", a) and re.fullmatch(r"(0x)?[0-9a-fA-F]{40}", b):
+        a, b = b, a
+    return "0x" + a if re.fullmatch(r"[0-9a-fA-F]{40}", a) else a, b
+
+
+def _forma(x):
+    """Describe un dato sin revelarlo, para que el aviso diga qué hay que corregir."""
+    n = len(x or "")
+    if not n:
+        return "está vacía"
+    if re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", x):
+        return "es una clave privada (64 caracteres)"
+    if re.fullmatch(r"0x[0-9a-fA-F]{40}", x):
+        return "es una dirección (40 caracteres)"
+    return f"tiene {n} caracteres" + ("" if re.fullmatch(r"(0x)?[0-9a-fA-F]*", x) else " y algunos no son válidos")
+
+
 class CcxtExchange:
     def __init__(self, exchange_id, quote="USDT", api_key="", secret="", password="", par_quote=None):
         if exchange_id not in ccxt.exchanges:
@@ -60,7 +80,8 @@ class CcxtExchange:
             # privada de una API wallet (agente que opera pero no puede retirar).
             opciones["options"] = {"defaultType": "spot"}
             if api_key:
-                opciones.update({"walletAddress": api_key.strip(), "privateKey": secret.strip()})
+                direccion, privada = _ordenar_claves(api_key, secret)
+                opciones.update({"walletAddress": direccion, "privateKey": privada})
         elif api_key:
             opciones.update({"apiKey": api_key, "secret": secret})
         if password:
@@ -91,12 +112,18 @@ class CcxtExchange:
         self._cuenta_lista = True
         try:
             pegada = self.ex.walletAddress
-            rol = self._info_hl({"type": "userRole", "user": pegada})
+            # Con una dirección mal formada Hyperliquid responde 422 a todo: se trata como «sin cuenta».
+            valida = re.fullmatch(r"0x[0-9a-fA-F]{40}", pegada or "")
+            rol = self._info_hl({"type": "userRole", "user": pegada}) if valida else {"role": "missing"}
             if rol.get("role") in ("user", "vault", "subAccount"):
                 return
             if rol.get("role") == "agent":
                 principal = (rol.get("data") or {}).get("user")
                 motivo = "la dirección que pegaste es la de la API wallet"
+            elif not re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", self.ex.privateKey or ""):
+                self.aviso_cuenta = (f"Hyperliquid: la clave privada guardada no sirve: {_forma(self.ex.privateKey)} y debe tener 64. "
+                                     f"La dirección {_forma(pegada)}. Vuelve a pegar las dos en «Cambiar claves».")
+                return
             else:  # «missing»: quizá la clave privada es de una API wallet de otra cuenta
                 firmante = self.ex.eth_get_address_from_private_key(self.ex.privateKey)
                 rol_f = self._info_hl({"type": "userRole", "user": firmante})
@@ -106,7 +133,8 @@ class CcxtExchange:
                     principal = firmante  # la clave es de la billetera principal (puede retirar: mejor una API wallet)
                 else:
                     principal = None
-                motivo = "la dirección que pegaste no tiene cuenta en Hyperliquid"
+                motivo = ("la dirección que pegaste no tiene cuenta en Hyperliquid" if valida
+                          else "la dirección guardada no es válida (debe ser 0x + 40 caracteres)")
             if principal:
                 self.ex.walletAddress = principal
                 self.aviso_cuenta = f"Hyperliquid: {motivo}; uso tu cuenta principal {principal[:6]}…{principal[-4:]}. Corrígelo en «Cambiar claves» cuando puedas."
@@ -134,6 +162,8 @@ class CcxtExchange:
         if not self.con_claves:
             raise ErrorExchange("Sin claves del exchange: solo modo simulación")
         self.cuenta()
+        if self.id in BILLETERA and not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.ex.walletAddress or ""):
+            raise ErrorExchange(self.aviso_cuenta or "Hyperliquid: la dirección guardada no es válida. Corrígela en «Cambiar claves».")
         try:
             b = self.ex.fetch_balance()
         except ccxt.BaseError as e:
